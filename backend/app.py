@@ -303,7 +303,8 @@ def _read_upload_file(file_storage):
         df = pd.read_csv(file_storage, dtype=object, keep_default_na=False, na_values=[''])
     else:
         raise ValueError("Unsupported file type. Upload a .xlsx or .csv file matching the portal template.")
-    df.columns = [str(c).strip().upper() for c in df.columns]
+    # "X Store" and "OP Target" are as good as X_STORE and OP_TARGET: spaces become underscores.
+    df.columns = ['_'.join(str(c).upper().split()) for c in df.columns]
     return df, filename
 
 
