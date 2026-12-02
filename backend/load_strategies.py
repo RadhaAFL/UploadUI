@@ -14,12 +14,16 @@ rows. A portal can replace that pre-insert step entirely with a
   append          Insert only; never deletes. Sales data.
   upsert          Replace the rows whose key (e.g. STORE_CODE + BRAND) is in the
                   file, insert the rest. Status masters.
+  replace_keys    Delete every row whose key value(s) (e.g. LOAD_RUN_DATE = a
+                  month) appear in the file, then insert the file. Unlike
+                  upsert, the key need not be unique per row. Monthly loads.
 """
 
 REPLACE_PERIOD = "replace_period"
 TRUNCATE_LOAD = "truncate_load"
 APPEND = "append"
 UPSERT = "upsert"
+REPLACE_KEYS = "replace_keys"
 
 DEFAULT_STRATEGY = REPLACE_PERIOD
 
@@ -46,6 +50,13 @@ STRATEGIES = {
         "needs_keys": True,
         "summary": "For each row in the file, replaces the existing row with the same key columns; "
                    "rows whose key is not in the table yet are added. Other rows are left alone.",
+    },
+    REPLACE_KEYS: {
+        "label": "Replace by value (e.g. month)",
+        "needs_period": False,
+        "needs_keys": True,
+        "summary": "Deletes every existing row that has the same key column value(s) as any row in the file "
+                   "(for example the same month), then inserts the file. Rows with other values are left alone.",
     },
 }
 
@@ -115,7 +126,7 @@ def prepare_target(strategy: str, cursor, config: dict, period: "dict | None", b
         cursor.execute(f"TRUNCATE TABLE {table}")
         return existing
 
-    if strategy == UPSERT:
+    if strategy in (UPSERT, REPLACE_KEYS):
         key_cols = config.get("key_columns") or []
         if not key_cols:
             raise ValueError("upsert needs key_columns.")

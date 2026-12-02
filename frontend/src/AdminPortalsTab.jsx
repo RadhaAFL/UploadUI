@@ -52,7 +52,7 @@ function configFromForm(f, needsPeriod, needsKeys) {
   return cfg
 }
 
-const STRATEGY_BADGE = { replace_period: 'Replace period', truncate_load: 'Truncate & load', append: 'Append', upsert: 'Update or add' }
+const STRATEGY_BADGE = { replace_period: 'Replace period', truncate_load: 'Truncate & load', append: 'Append', upsert: 'Update or add', replace_keys: 'Replace by value' }
 
 export default function AdminPortalsTab({ user, portals, strategies, loading, onChanged, onManageUsers }) {
   const [selected, setSelected] = useState(null)   // portal id | 'new' | null
@@ -96,7 +96,7 @@ export default function AdminPortalsTab({ user, portals, strategies, loading, on
 
   const strategyInfo = strategies.find(s => s.id === form?.load_strategy)
   const needsPeriod = strategyInfo ? strategyInfo.needs_period : form?.load_strategy === 'replace_period'
-  const needsKeys = strategyInfo ? !!strategyInfo.needs_keys : form?.load_strategy === 'upsert'
+  const needsKeys = strategyInfo ? !!strategyInfo.needs_keys : ['upsert', 'replace_keys'].includes(form?.load_strategy)
   const columnKeys = useMemo(
     () => (form?.columns || []).map(c => c.key.trim().toUpperCase()).filter(Boolean),
     [form?.columns],

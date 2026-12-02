@@ -6,6 +6,12 @@ deployed through git, never typed into the browser, so it gets code review
 and nothing a user or a compromised admin account can submit is ever
 executed. Both functions are optional:
 
+    def read_file(file_storage, ctx):
+        # Optional. Replaces the built-in .xlsx/.csv parser for this portal, for
+        # files the app can't read itself (e.g. a multi-sheet .xlsb workbook).
+        # Return a DataFrame whose column names are already upper-case.
+        # Raise ValueError("...") to reject the file with that message.
+
     def prepare(df, ctx):
         # Runs right after the file is parsed (headers already upper-cased),
         # before the built-in column/date/period checks. Return the
@@ -79,6 +85,16 @@ def load_hooks(portal_id: str):
 
     _cache[portal_id] = (mtime, module)
     return module
+
+
+def run_read_file(portal_id: str, file_storage, ctx: dict):
+    """Apply the portal's read_file() hook. Returns a DataFrame, or None if the
+    portal has no such hook (caller then uses the built-in parser)."""
+    module = load_hooks(portal_id)
+    fn = getattr(module, "read_file", None) if module else None
+    if fn is None:
+        return None
+    return fn(file_storage, ctx)
 
 
 def run_prepare(portal_id: str, df, ctx: dict):

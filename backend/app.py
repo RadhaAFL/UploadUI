@@ -303,8 +303,9 @@ def _read_upload_file(file_storage):
         df = pd.read_csv(file_storage, dtype=object, keep_default_na=False, na_values=[''])
     else:
         raise ValueError("Unsupported file type. Upload a .xlsx or .csv file matching the portal template.")
-    # "X Store" and "OP Target" are as good as X_STORE and OP_TARGET: spaces become underscores.
-    df.columns = ['_'.join(str(c).upper().split()) for c in df.columns]
+    # "X Store", "OP Target" and "Winter/Non Winter" are as good as X_STORE, OP_TARGET and
+    # WINTER_NON_WINTER: anything but letters, digits and underscore becomes an underscore.
+    df.columns = [re.sub(r'[^A-Z0-9_]+', '_', str(c).strip().upper()) for c in df.columns]
     return df, filename
 
 
@@ -435,13 +436,15 @@ def _build_upload_rows(df, config: dict, restrict_values):
                 )
 
     key_cols = config.get('key_columns') or []
-    if load_strategies.strategy_of(config) == load_strategies.UPSERT and key_cols:
+    strategy_now = load_strategies.strategy_of(config)
+    if strategy_now in (load_strategies.UPSERT, load_strategies.REPLACE_KEYS) and key_cols:
         kv = work[key_cols]
         blank = sum(1 for r in kv.values.tolist() if any(v is None or v == '' for v in r))
         if blank:
             raise ValueError(f"{blank} row(s) have an empty {' / '.join(key_cols)} value. "
                              "Every row needs all of these to be matched. Fix the file and re-upload.")
-        dup = kv[kv.duplicated(keep=False)]
+        # replace_keys deletes by value, so many rows may share a key; upsert needs one row per key.
+        dup = kv[kv.duplicated(keep=False)] if strategy_now == load_strategies.UPSERT else kv.iloc[0:0]
         if len(dup):
             ex = ', '.join('/'.join(map(str, r)) for r in dup.drop_duplicates().head(3).values.tolist())
             raise ValueError(f"{len(dup)} row(s) repeat the same {' + '.join(key_cols)} (e.g. {ex}). "
@@ -1230,7 +1233,12 @@ def start_upload():
         strategy = load_strategies.strategy_of(config)
         load_strategies.check_allowed(strategy, restrict_values)
 
-        df, filename = _read_upload_file(request.files['file'])
+        upload = request.files['file']
+        filename = (upload.filename or '').strip()
+        df = portal_hooks.run_read_file(portal_id, upload, {
+            "portal_id": portal_id, "config": config, "email": email, "filename": filename})
+        if df is None:
+            df, filename = _read_upload_file(upload)
         hook_ctx = {
             "portal_id": portal_id, "config": config, "email": email, "filename": filename,
             "period": _period_for_rule(config.get('period_rule')),

@@ -17,7 +17,10 @@ function restrictionText(vals) {
 
 // What an upload will do to the target table, in the words a user needs
 // before pressing confirm. `strategy` comes from the portal's load_strategy.
-function loadRuleText(strategy, table, period, brands) {
+function loadRuleText(strategy, table, period, brands, keys) {
+  if (strategy === 'replace_keys') {
+    return `This replaces the rows in ${table} that have the same ${(keys || []).join(' + ') || 'key'} as your file, then adds your file. Other rows are not touched.`
+  }
   if (strategy === 'truncate_load') return `This replaces ALL existing data in ${table} with your file.`
   if (strategy === 'append') return `This adds your rows to the existing data in ${table}. Nothing is deleted.`
   if (strategy === 'upsert') return `This updates rows in ${table} that match your file, and adds the rest. Other rows are not touched.`
@@ -209,7 +212,7 @@ export default function UploadPortal({ user, portal, onBack }) {
             <section className={`up-rule-card ${strategy === 'truncate_load' ? 'up-rule-warn' : ''}`}>
               <div className="up-rule-head">What this upload does</div>
               <div className="up-rule-body">
-                {loadRuleText(strategy, template.target_table, period, null)}
+                {loadRuleText(strategy, template.target_table, period, null, template.key_columns)}
               </div>
             </section>
 
@@ -244,7 +247,7 @@ export default function UploadPortal({ user, portal, onBack }) {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".xlsx,.xlsm,.csv"
+                  accept=".xlsx,.xlsm,.xlsb,.csv"
                   onChange={e => handleFile(e.target.files?.[0])}
                   disabled={validating || committing}
                   className="up-file-input"
@@ -254,7 +257,7 @@ export default function UploadPortal({ user, portal, onBack }) {
                   {validating ? (
                     <><span className="spinner" /> Validating file…</>
                   ) : (
-                    <>📤 Choose a .xlsx or .csv file matching the template above</>
+                    <>📤 Choose a .xlsx, .xlsb or .csv file matching the template above</>
                   )}
                 </label>
               </section>
@@ -298,7 +301,7 @@ export default function UploadPortal({ user, portal, onBack }) {
 
                 <div className="up-confirm-bar">
                   <div className="up-confirm-text">
-                    {loadRuleText(staged.load_strategy || strategy, template.target_table, staged.period, staged.brands_in_file)}
+                    {loadRuleText(staged.load_strategy || strategy, template.target_table, staged.period, staged.brands_in_file, template.key_columns)}
                     {' '}{staged.row_count.toLocaleString('en-IN')} rows will be loaded.
                   </div>
                   <button className="btn-primary" onClick={handleCommit} disabled={committing}>
