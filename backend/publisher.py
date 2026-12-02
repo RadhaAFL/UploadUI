@@ -23,7 +23,10 @@ load if the connection drops, and the job result says so.
 Everything here takes a `connect()` factory so it can be exercised against a
 stand-in warehouse.
 """
+import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pyodbc
 
@@ -32,7 +35,12 @@ import portal_hooks
 
 # SQL Server allows 2100 parameters in one statement; stay under with headroom.
 SQL_PARAM_LIMIT = 2000
-MAX_BATCH_ROWS = 150
+# A VALUES list may hold 1000 rows. Every INSERT is a separate commit (and a separate small file) in
+# Fabric, so fewer, bigger statements are much faster; the parameter cap is what usually limits a batch.
+MAX_BATCH_ROWS = 1000
+# Connections loading staging batches at the same time. Plain INSERTs into one table don't conflict
+# with each other in Fabric, so this scales the load; 1 restores the one-at-a-time behaviour.
+STAGE_WORKERS = max(1, int(os.environ.get("STAGE_WORKERS", "4")))
 MAX_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 2.0
 STAGE_META_COLUMNS = ["UPLOAD_ID", "BATCH_NO"]
@@ -193,40 +201,79 @@ def _hook_ctx(staged):
     }
 
 
-def stage_rows(connect, staging_table: str, columns: list, rows: list, upload_id: str, progress=None) -> int:
+def stage_rows(connect, staging_table: str, columns: list, rows: list, upload_id: str, progress=None,
+               workers: int = None) -> int:
     """Load all rows into the staging table; returns how many it now holds for
     this upload. Retries a dropped connection one batch at a time."""
     cols = list(columns) + STAGE_META_COLUMNS
     per = batch_rows_for(len(cols))
     total = len(rows)
+    starts = list(range(0, total, per))
+
     conn = _open(connect, autocommit=True)
     try:
         cursor = conn.cursor()
         # Clean slate for this upload id (a re-run after a crash starts clean).
         cursor.execute(f"DELETE FROM {staging_table} WHERE [UPLOAD_ID] = ?", [upload_id])
-        for batch_no, start in enumerate(range(0, total, per)):
-            chunk = rows[start:start + per]
-            sql = insert_sql(staging_table, cols, len(chunk))
-            params = [v for row in chunk for v in (*row, upload_id, batch_no)]
-            for attempt in range(1, MAX_ATTEMPTS + 1):
-                try:
-                    cursor.execute(sql, params)
-                    break
-                except Exception as e:
-                    if not is_transient(e) or attempt == MAX_ATTEMPTS:
-                        raise
-                    # The batch may or may not have reached the server. Reconnect,
-                    # remove any copy of exactly this batch, and send it again.
-                    time.sleep(RETRY_DELAY_SECONDS * attempt)
-                    _close(conn)
-                    conn = _open(connect, autocommit=True)
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        f"DELETE FROM {staging_table} WHERE [UPLOAD_ID] = ? AND [BATCH_NO] = ?", [upload_id, batch_no])
-            if progress:
-                progress(min(start + per, total), total)
-        cursor.execute(f"SELECT COUNT(*) FROM {staging_table} WHERE [UPLOAD_ID] = ?", [upload_id])
-        return int(cursor.fetchone()[0])
+    finally:
+        _close(conn)
+
+    lock = threading.Lock()
+    pending = iter(enumerate(starts))     # (batch_no, start), handed out one at a time
+    done_rows = [0]
+    failed = threading.Event()
+
+    def worker():
+        wconn = _open(connect, autocommit=True)
+        try:
+            wcur = wconn.cursor()
+            while not failed.is_set():
+                with lock:
+                    nxt = next(pending, None)
+                if nxt is None:
+                    return
+                batch_no, start = nxt
+                chunk = rows[start:start + per]
+                sql = insert_sql(staging_table, cols, len(chunk))
+                params = [v for row in chunk for v in (*row, upload_id, batch_no)]
+                for attempt in range(1, MAX_ATTEMPTS + 1):
+                    try:
+                        wcur.execute(sql, params)
+                        break
+                    except Exception as e:
+                        if not is_transient(e) or attempt == MAX_ATTEMPTS:
+                            raise
+                        # The batch may or may not have reached the server. Reconnect,
+                        # remove any copy of exactly this batch, and send it again.
+                        time.sleep(RETRY_DELAY_SECONDS * attempt)
+                        _close(wconn)
+                        wconn = _open(connect, autocommit=True)
+                        wcur = wconn.cursor()
+                        wcur.execute(
+                            f"DELETE FROM {staging_table} WHERE [UPLOAD_ID] = ? AND [BATCH_NO] = ?", [upload_id, batch_no])
+                if progress:
+                    with lock:
+                        done_rows[0] += len(chunk)
+                        progress(done_rows[0], total)
+        except BaseException:
+            failed.set()      # the other workers stop picking up batches
+            raise
+        finally:
+            _close(wconn)
+
+    n_workers = max(1, min(workers or STAGE_WORKERS, len(starts)))
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futures = [pool.submit(worker) for _ in range(n_workers)]
+        errors = [f.exception() for f in futures]      # waits for all of them
+    errors = [e for e in errors if e is not None]
+    if errors:
+        raise errors[0]
+
+    conn = _open(connect, autocommit=True)
+    try:
+        cur = conn.cursor()
+        cur.execute(f"SELECT COUNT(*) FROM {staging_table} WHERE [UPLOAD_ID] = ?", [upload_id])
+        return int(cur.fetchone()[0])
     finally:
         _close(conn)
 
