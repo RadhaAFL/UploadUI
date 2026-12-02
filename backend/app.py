@@ -1229,7 +1229,11 @@ def start_upload():
             return jsonify({"error": busy["message"], "busy": busy}), 409
 
         restrict_col = config.get('restrict_col')
-        restrict_values = _load_user_restrict_values(portal_id, email, restrict_col) if restrict_col else None
+        # Always run the lookup: besides the brand values it raises if this user has no access to the
+        # portal at all, which must hold for portals without a restriction column too.
+        restrict_values = _load_user_restrict_values(portal_id, email, restrict_col)
+        if not restrict_col:
+            restrict_values = None
         strategy = load_strategies.strategy_of(config)
         load_strategies.check_allowed(strategy, restrict_values)
 
