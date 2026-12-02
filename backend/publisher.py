@@ -43,6 +43,20 @@ _TRANSIENT_MARKERS = (
 )
 
 
+# Fabric Warehouse uses snapshot isolation: when anything else commits a change to a table this
+# transaction writes (its own background compaction after thousands of small inserts, for one),
+# the transaction is aborted with an "update conflict" and rolled back. Nothing was applied, so the
+# whole swap can simply be run again after a pause.
+SWAP_CONFLICT_ATTEMPTS = 5
+SWAP_CONFLICT_DELAY_SECONDS = 15.0
+_CONFLICT_MARKERS = ("update conflict", "snapshot isolation transaction aborted", "(24556)", "(3960)")
+
+
+def is_conflict(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(m in text for m in _CONFLICT_MARKERS)
+
+
 class PublishError(Exception):
     """A failure with a message fit to show the user.
 
@@ -337,17 +351,26 @@ def publish(connect, staged: dict, progress=None, set_state=None) -> dict:
             live_changed=False)
 
     state("publishing")
-    try:
-        out = swap(connect, staged, upload_id)
-    except PublishError as e:
-        if e.live_changed is False:
+    attempt = 1
+    while True:
+        try:
+            out = swap(connect, staged, upload_id)
+            break
+        except PublishError as e:
+            if e.live_changed is False:
+                discard_staged(connect, staging, upload_id)
+            raise
+        except Exception as e:
+            if is_conflict(e) and attempt < SWAP_CONFLICT_ATTEMPTS:
+                # Rolled back, live table untouched: wait for the other change to settle, run it again.
+                time.sleep(SWAP_CONFLICT_DELAY_SECONDS * attempt)
+                attempt += 1
+                continue
             discard_staged(connect, staging, upload_id)
-        raise
-    except Exception as e:
-        discard_staged(connect, staging, upload_id)
-        raise PublishError(
-            f"Replacing the live data failed and was rolled back: {_short(e)}. The live table was not changed.",
-            live_changed=False) from e
+            tries = f" (tried {attempt} times)" if attempt > 1 else ""
+            raise PublishError(
+                f"Replacing the live data failed and was rolled back{tries}: {_short(e)}. "
+                "The live table was not changed.", live_changed=False) from e
     out["staged"] = True
     return out
 
