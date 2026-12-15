@@ -148,6 +148,9 @@ def prepare_target(strategy: str, cursor, config: dict, period: "dict | None", b
             # Validation rejects such a config on save; refuse to silently
             # turn into an append if one slips through.
             raise ValueError("replace_period needs a period rule and a date column.")
+        if restrict_col and not brands:
+            # Never fall back to deleting every brand's rows for the period.
+            raise ValueError(f"The file has no {restrict_col} values, so it can't be matched to the rows to replace.")
         where = [f"[{date_col}] BETWEEN ? AND ?"]
         params = [period["start"], period["end"]]
         if restrict_col and brands:

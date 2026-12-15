@@ -297,12 +297,23 @@ def _read_upload_file(file_storage):
     """Parse an uploaded .xlsx/.xlsm/.csv into a DataFrame with upper-cased headers."""
     filename = (file_storage.filename or '').strip()
     ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-    if ext in ('xlsx', 'xlsm'):
-        df = pd.read_excel(file_storage, dtype=object, engine='openpyxl')
-    elif ext == 'csv':
-        df = pd.read_csv(file_storage, dtype=object, keep_default_na=False, na_values=[''])
-    else:
-        raise ValueError("Unsupported file type. Upload a .xlsx or .csv file matching the portal template.")
+    try:
+        if ext in ('xlsx', 'xlsm'):
+            df = pd.read_excel(file_storage, dtype=object, engine='openpyxl')
+        elif ext == 'csv':
+            df = pd.read_csv(file_storage, dtype=object, keep_default_na=False, na_values=[''])
+        else:
+            raise ValueError("Unsupported file type. Upload a .xlsx or .csv file matching the portal template.")
+    except UnicodeDecodeError:
+        raise ValueError("This CSV isn't UTF-8 text. In Excel use Save As → \"CSV UTF-8\", or upload the .xlsx instead.") from None
+    except ValueError:
+        raise
+    except Exception:
+        # A renamed or damaged file (BadZipFile, a parser error, …): say so, don't show a stack trace.
+        raise ValueError(f"Couldn't read {filename or 'this file'} as a .{ext or 'xlsx'} file. "
+                         "Open it in Excel, save it again as .xlsx or CSV, and upload that.") from None
+    # Blank spreadsheet rows (formatted but empty) would otherwise be loaded as empty rows.
+    df = df.dropna(how='all')
     # "X Store", "OP Target" and "Winter/Non Winter" are as good as X_STORE, OP_TARGET and
     # WINTER_NON_WINTER: anything but letters, digits and underscore becomes an underscore.
     df.columns = [re.sub(r'[^A-Z0-9_]+', '_', str(c).strip().upper()) for c in df.columns]
@@ -381,11 +392,24 @@ def _build_upload_rows(df, config: dict, restrict_values):
             work[date_col], format=date_format, errors='coerce',
             dayfirst=bool(date_format and date_format.lstrip().startswith('%d')),  # silences pandas' dayfirst warning
         )
-        bad_dates = int(parsed.isna().sum())
+        if date_format and date_format.lstrip().startswith('%Y'):
+            # Year-first can't be misread, so a trailing time ("2026-12-01 00:00:00") is accepted too.
+            retry = parsed.isna()
+            if retry.any():
+                parsed[retry] = pd.to_datetime(work.loc[retry, date_col], format='ISO8601', errors='coerce')
+        bad = parsed.isna()
+        bad_dates = int(bad.sum())
+        hint = ''
+        if bad_dates:
+            first = work.loc[bad, date_col].iloc[0]
+            empty = first is None or (isinstance(first, float) and pd.isna(first)) or first == ''
+            hint = " The first one is empty." if empty else f" The first one is {str(first)!r}."
+            if date_format:
+                hint += f" Dates should look like {date.today().strftime(date_format)}."
         work[date_col] = parsed.dt.date
     if bad_dates:
         raise ValueError(
-            f"{bad_dates} row(s) have a missing or unreadable {date_col} value. Fix the file and re-upload."
+            f"{bad_dates} row(s) have a missing or unreadable {date_col} value.{hint} Fix the file and re-upload."
         )
 
     null_counts = {}
@@ -427,6 +451,13 @@ def _build_upload_rows(df, config: dict, restrict_values):
 
     brands_in_file = []
     if restrict_col and restrict_col in work.columns:
+        # A blank value can't be matched to anyone's permission, and a delete-by-period upload only
+        # removes the values listed in the file, so rows with no value would never be replaced
+        # (and a file with none at all must not be allowed to delete the whole period).
+        blank_vals = sum(1 for v in work[restrict_col].tolist() if not v)
+        if blank_vals:
+            raise ValueError(f"{blank_vals} row(s) have an empty {restrict_col}. "
+                             f"Every row needs a {restrict_col}. Fix the file and re-upload.")
         brands_in_file = sorted({v for v in work[restrict_col].tolist() if v})
         if restrict_values is not None:
             disallowed = sorted(set(brands_in_file) - set(restrict_values))
@@ -1299,7 +1330,8 @@ def start_upload():
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         print("Upload validate failed:", traceback.format_exc(), flush=True)
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"The file couldn't be checked because of an unexpected error ({type(e).__name__}: {e}). "
+                                 "Tell an administrator."}), 500
 
 
 @app.route('/upload/commit', methods=['POST'])
